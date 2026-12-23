@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -12,9 +13,26 @@
 
 #include <glog/logging.h>
 
+#include "environ.h"
+#include "environment_variables.h"
 #include "hf3fs/hf3fs.h"
 
 namespace mooncake {
+
+namespace {
+
+// Bounded wait for one USRBIO CQE. MC_HF3FS_IO_TIMEOUT_SEC (seconds) bounds
+// each hf3fs_wait_for_ios call so a hung or remounted 3fs mount surfaces as
+// an error instead of blocking the caller forever. Zero (default) keeps the
+// historical infinite wait.
+int64_t IoTimeoutSec() {
+    static const int64_t timeout =
+        Environ::ReadOr(Hf3fsIoEnvironmentVariables::MC_HF3FS_IO_TIMEOUT_SEC,
+                        int64_t{0});
+    return timeout;
+}
+
+}  // namespace
 
 // Destructor must be defined in .cpp where USRBIOResourceManager is complete.
 Hf3fsAdapter::~Hf3fsAdapter() = default;
@@ -154,6 +172,27 @@ tl::expected<void, ErrorCode> Hf3fsAdapter::PreallocateFile(
     return {};
 }
 
+int Hf3fsAdapter::WaitForCqe(struct hf3fs_ior* ior, struct hf3fs_cqe* cqe) {
+    const int64_t timeout_sec = IoTimeoutSec();
+    if (timeout_sec <= 0) {
+        return hf3fs_wait_for_ios(ior, cqe, 1, 1, nullptr);
+    }
+    struct timespec abs_timeout;
+    if (clock_gettime(CLOCK_REALTIME, &abs_timeout) != 0) {
+        return hf3fs_wait_for_ios(ior, cqe, 1, 1, nullptr);
+    }
+    abs_timeout.tv_sec += timeout_sec;
+    return hf3fs_wait_for_ios(ior, cqe, 1, 1, &abs_timeout);
+}
+
+void Hf3fsAdapter::InvalidateResourcesOnMountFailure() {
+    LOG(WARNING)
+        << "hf3fs I/O failed with a mount-level error; invalidating USRBIO "
+           "resources. Threads will re-create them against the current "
+           "mount on their next I/O.";
+    resource_manager_->InvalidateAllResources();
+}
+
 tl::expected<size_t, ErrorCode> Hf3fsAdapter::WriteAt(int fd, const iovec* iov,
                                                       int iovcnt,
                                                       int64_t offset) {
@@ -208,8 +247,10 @@ tl::expected<size_t, ErrorCode> Hf3fsAdapter::WriteAt(int fd, const iovec* iov,
         ret = hf3fs_submit_ios(&ior_write);
         if (ret < 0) break;
         struct hf3fs_cqe cqe;
-        ret = hf3fs_wait_for_ios(&ior_write, &cqe, 1, 1, nullptr);
-        if (ret < 0 || cqe.result < 0) break;
+        ret = WaitForCqe(&ior_write, &cqe);
+        // ret == 0 is a timeout: cqe was never filled, so it must be
+        // checked before touching cqe.result.
+        if (ret <= 0 || cqe.result < 0) break;
 
         size_t bytes_written = cqe.result;
         if (bytes_written == 0) break;
@@ -220,6 +261,7 @@ tl::expected<size_t, ErrorCode> Hf3fsAdapter::WriteAt(int fd, const iovec* iov,
     }
 
     if (total_written != total_length) {
+        InvalidateResourcesOnMountFailure();
         return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
     }
     return total_written;
@@ -262,8 +304,10 @@ tl::expected<size_t, ErrorCode> Hf3fsAdapter::ReadAt(int fd, iovec* iov,
         ret = hf3fs_submit_ios(&ior_read);
         if (ret < 0) break;
         struct hf3fs_cqe cqe;
-        ret = hf3fs_wait_for_ios(&ior_read, &cqe, 1, 1, nullptr);
-        if (ret < 0 || cqe.result < 0) break;
+        ret = WaitForCqe(&ior_read, &cqe);
+        // ret == 0 is a timeout: cqe was never filled, so it must be
+        // checked before touching cqe.result.
+        if (ret <= 0 || cqe.result < 0) break;
 
         size_t bytes_read = cqe.result;
         if (bytes_read == 0) break;
@@ -289,6 +333,7 @@ tl::expected<size_t, ErrorCode> Hf3fsAdapter::ReadAt(int fd, iovec* iov,
     }
 
     if (total_read != total_length) {
+        InvalidateResourcesOnMountFailure();
         return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
     }
     return total_read;

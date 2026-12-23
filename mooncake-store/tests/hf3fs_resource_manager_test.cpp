@@ -137,4 +137,41 @@ TEST_F(Hf3fsResourceManagerTest, ConcurrentThreadsHaveSeparateResources) {
     }
 }
 
+TEST_F(Hf3fsResourceManagerTest, InvalidateAllResourcesForcesRebuild) {
+    USRBIOResourceManager manager;
+    auto* resource = manager.getThreadResource();
+    ASSERT_NE(resource, nullptr);
+    EXPECT_TRUE(resource->initialized);
+
+    // Invalidation is lazy: it never touches another thread's resources, so
+    // the stale resource stays initialized until its owning thread looks it
+    // up again.
+    const int calls_before = hf3fs_test::calls;
+    manager.InvalidateAllResources();
+
+    // The next lookup observes the new epoch, tears down the stale resource
+    // and re-creates it.
+    auto* rebuilt = manager.getThreadResource();
+    ASSERT_NE(rebuilt, nullptr);
+    EXPECT_TRUE(rebuilt->initialized);
+    // Re-creation issued a fresh iov + 2 ior creations.
+    EXPECT_GT(hf3fs_test::calls, calls_before);
+    EXPECT_EQ(hf3fs_test::live_iovs, 1);
+    EXPECT_EQ(hf3fs_test::live_rings, 2);
+}
+
+TEST_F(Hf3fsResourceManagerTest, InvalidateAllResourcesIsIdempotent) {
+    USRBIOResourceManager manager;
+    auto* resource = manager.getThreadResource();
+    ASSERT_NE(resource, nullptr);
+
+    manager.InvalidateAllResources();
+    manager.InvalidateAllResources();
+    auto* rebuilt = manager.getThreadResource();
+    ASSERT_NE(rebuilt, nullptr);
+    EXPECT_TRUE(rebuilt->initialized);
+    // A rebuilt resource survives further lookups without invalidation.
+    EXPECT_EQ(manager.getThreadResource(), rebuilt);
+}
+
 }  // namespace mooncake::test

@@ -6,9 +6,17 @@
 
 namespace mooncake {
 
-// Forward declaration: avoid including hf3fs/hf3fs.h in the header.
-// Full type is only used in hf3fs_adapter.cpp.
+// Forward declarations: avoid including hf3fs/hf3fs.h in the header.
+// Full types are only used in hf3fs_adapter.cpp. hf3fs_ior/hf3fs_cqe are
+// C structs in the global namespace.
 class USRBIOResourceManager;
+
+}  // namespace mooncake
+
+struct hf3fs_ior;
+struct hf3fs_cqe;
+
+namespace mooncake {
 
 class Hf3fsAdapter : public FileSystemAdapter {
    public:
@@ -42,6 +50,11 @@ class Hf3fsAdapter : public FileSystemAdapter {
 
     bool SupportsBatchIo() const override { return true; }
 
+    // USRBIO fds survive a 3fs remount only after re-registration, and the
+    // per-thread iov/ior must be re-created against the new mount. Both are
+    // recoverable, so opt into the backend's reopen-and-retry path.
+    bool SupportsFdReopen() const override { return true; }
+
     tl::expected<void, ErrorCode> Init(const std::string& mount_path) override;
 
     tl::expected<void, ErrorCode> Shutdown() override;
@@ -49,6 +62,16 @@ class Hf3fsAdapter : public FileSystemAdapter {
     const char* GetName() const override { return "hf3fs"; }
 
    private:
+    // Bounded wait for one CQE. Returns 0 on timeout, the CQE count
+    // otherwise (>= 1 on success, < 0 on error), mirroring
+    // hf3fs_wait_for_ios.
+    int WaitForCqe(struct hf3fs_ior* ior, struct hf3fs_cqe* cqe);
+
+    // Drop every thread's USRBIO resources so the next I/O on each thread
+    // re-creates them against the current mount. Called after an I/O error
+    // that indicates the mount went away (remount, FUSE abort).
+    void InvalidateResourcesOnMountFailure();
+
     std::unique_ptr<USRBIOResourceManager> resource_manager_;
 };
 

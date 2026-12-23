@@ -43,6 +43,18 @@ class USRBIOResourceManager {
         return getThreadResource(default_config_);
     }
 
+    // Invalidate every thread's USRBIO resources. Each thread's next
+    // getThreadResource() observes the new epoch and re-Creates its iov/ior
+    // against the (new) mount. Never destroys another thread's resources, so
+    // it is safe to call while other threads are blocked in I/O: they fail
+    // their bounded wait, and rebuild on the next call.
+    void InvalidateAllResources() { epoch_.fetch_add(1, std::memory_order_acq_rel); }
+
+    // Current epoch, for the per-thread cache validation.
+    uint64_t epoch() const {
+        return epoch_.load(std::memory_order_acquire);
+    }
+
     ~USRBIOResourceManager();
 
    private:
@@ -52,6 +64,10 @@ class USRBIOResourceManager {
 
     // Unique across manager lifetimes, including reuse of the same address.
     const uint64_t cache_id_;
+
+    // Bumped by InvalidateAllResources(); a mismatch invalidates the
+    // thread-local fast path so the next lookup re-Initializes.
+    std::atomic<uint64_t> epoch_{0};
 
     // Thread resources map protection lock
     std::mutex resource_map_mutex;

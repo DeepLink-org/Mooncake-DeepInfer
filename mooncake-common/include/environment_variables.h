@@ -281,6 +281,12 @@ struct FilereadWorkerPoolEnvironmentVariables {
     MC_DEFINE_ENV_VAR(std::string, MC_FILEREAD_WORKERS);
 };
 
+struct Hf3fsIoEnvironmentVariables {
+    // Bounded wait for one USRBIO CQE, in seconds. Zero (the default)
+    // preserves the historical infinite wait.
+    MC_DEFINE_ENV_VAR(int64_t, MC_HF3FS_IO_TIMEOUT_SEC);
+};
+
 struct NoFWorkerPoolEnvironmentVariables {
     // Preserve the raw value in invalid-value warnings.
     MC_DEFINE_ENV_VAR(std::string, MC_NOF_WORKERS);

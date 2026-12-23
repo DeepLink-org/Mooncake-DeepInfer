@@ -69,14 +69,23 @@ struct ThreadUSRBIOResource *USRBIOResourceManager::getThreadResource(
     const Hf3fsConfig &config) {
     struct Cache {
         uint64_t manager_id = 0;
+        uint64_t epoch = 0;
         ThreadUSRBIOResource *resource = nullptr;
     };
     static thread_local Cache cache;
 
+    const uint64_t epoch = this->epoch();
     // Check the identity before dereferencing the borrowed pointer: a previous
     // manager may have been destroyed, even at the same address as this one.
-    if (cache.manager_id == cache_id_ && cache.resource->initialized) {
-        return cache.resource;
+    // An epoch mismatch means InvalidateAllResources() ran: drop the stale
+    // resource so the slow path re-Initializes it against the new mount.
+    if (cache.manager_id == cache_id_ && cache.resource) {
+        if (cache.epoch == epoch && cache.resource->initialized) {
+            return cache.resource;
+        }
+        std::lock_guard<std::mutex> lock(resource_map_mutex);
+        cache.resource->Cleanup();
+        cache = {};
     }
 
     std::lock_guard<std::mutex> lock(resource_map_mutex);
@@ -85,7 +94,7 @@ struct ThreadUSRBIOResource *USRBIOResourceManager::getThreadResource(
     // Cleanup() invalidates the fast path. Failed initialization is retried on
     // the next lookup, without caching a partially initialized resource.
     if (!resource->Initialize(config)) return nullptr;
-    cache = {cache_id_, resource.get()};
+    cache = {cache_id_, epoch, resource.get()};
     return resource.get();
 }
 
