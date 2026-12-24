@@ -7,6 +7,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <set>
 #include <string_view>
 #include <unordered_set>
 #include <boost/functional/hash.hpp>
@@ -680,6 +681,44 @@ void DistributedStorageBackend::ExecuteShardBatchIo(
     }
     // Shard I/O fails short transfers.
     SubmitBatchIo(io_requests, io_ops, results, write, false);
+
+    if (!fs_adapter_->SupportsFdReopen()) return;
+
+    // A remount invalidates every cached shard fd at once, so a batch that
+    // fails wholesale (all requests erroring) is a mount-level failure, not
+    // per-key corruption. Reopen each affected shard once and retry the
+    // failed requests through the fresh descriptors. Without this, the
+    // batch path keeps using stale fds until some external event rotates
+    // the shard cache, which can take minutes after a remount.
+    std::set<ShardFile*> reopened;
+    std::vector<FdIoRequest> retry_requests;
+    std::vector<DfsIoOp*> retry_ops;
+    for (size_t i = 0; i < io_ops.size(); ++i) {
+        if (results[io_ops[i]->index]) continue;
+        auto shard = GetOrOpenShard(io_ops[i]->descriptor);
+        if (!shard) continue;
+        if (!reopened.insert(*shard).second) {
+            // Already reopened in this batch; reuse the fresh fd.
+            retry_requests.push_back({(*shard)->fd, io_ops[i]->iovs.data(),
+                                      static_cast<int>(io_ops[i]->iovs.size()),
+                                      io_ops[i]->file_offset});
+            retry_ops.push_back(io_ops[i]);
+            continue;
+        }
+        // Match ExecuteSingleIo's admission pattern: stop new readers,
+        // then take the exclusive lock so in-flight I/O drains first.
+        std::unique_lock admission((*shard)->admission_mutex);
+        std::lock_guard lock((*shard)->mutex);
+        auto reopen = ReopenShardLocked(**shard);
+        if (!reopen) continue;
+        retry_requests.push_back({(*shard)->fd, io_ops[i]->iovs.data(),
+                                  static_cast<int>(io_ops[i]->iovs.size()),
+                                  io_ops[i]->file_offset});
+        retry_ops.push_back(io_ops[i]);
+    }
+    if (!retry_requests.empty()) {
+        SubmitBatchIo(retry_requests, retry_ops, results, write, false);
+    }
 }
 
 void DistributedStorageBackend::ExecuteBucketBatchIo(
