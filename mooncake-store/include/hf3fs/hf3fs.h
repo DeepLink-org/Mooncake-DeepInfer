@@ -27,6 +27,9 @@ struct Hf3fsConfig {
     // prepared I/O requests to server ASAP.
     size_t io_depth = 0;  // IO batch processing depth
     int ior_timeout = 0;  // IO timeout (milliseconds)
+    // Bounded wait for one USRBIO CQE and for USRBIO setup (iovcreate/
+    // iorcreate), in seconds. Zero keeps the historical unbounded waits.
+    int64_t io_timeout_sec = 0;
 };
 
 class USRBIOResourceManager {

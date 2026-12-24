@@ -51,6 +51,7 @@ tl::expected<void, ErrorCode> Hf3fsAdapter::Init(
     } else {
         config.mount_root = mount_path;
     }
+    config.io_timeout_sec = IoTimeoutSec();
     resource_manager_->setDefaultParams(config);
     return {};
 }
