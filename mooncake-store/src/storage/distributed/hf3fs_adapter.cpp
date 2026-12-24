@@ -185,6 +185,27 @@ int Hf3fsAdapter::WaitForCqe(struct hf3fs_ior* ior, struct hf3fs_cqe* cqe) {
     return hf3fs_wait_for_ios(ior, cqe, 1, 1, &abs_timeout);
 }
 
+// Whether an I/O error indicates the 3fs mount went away (hung daemon,
+// remount, connection loss) rather than a caller bug. Only mount-level
+// errors justify dropping every thread's USRBIO resources.
+bool Hf3fsAdapter::IsMountLevelError(int err) {
+    switch (err) {
+        case EIO:
+        case ENOTCONN:
+        case ESTALE:
+        case ECONNRESET:
+        case ETIMEDOUT:
+        case EPIPE:
+        case EPROTO:
+        case ESHUTDOWN:
+            return true;
+        default:
+            // EINVAL (bad args), EBADF (fd not registered), EACCES (wrong
+            // open mode), EAGAIN (ring full) are caller errors.
+            return false;
+    }
+}
+
 void Hf3fsAdapter::InvalidateResourcesOnMountFailure() {
     LOG(WARNING)
         << "hf3fs I/O failed with a mount-level error; invalidating USRBIO "
@@ -221,6 +242,7 @@ tl::expected<size_t, ErrorCode> Hf3fsAdapter::WriteAt(int fd, const iovec* iov,
     int iov_idx = 0;
     size_t iov_off = 0;
     off_t current_offset = static_cast<off_t>(offset);
+    int io_error = 0;
 
     while (remaining > 0) {
         size_t chunk = std::min(remaining, resource->config_.iov_size);
@@ -243,14 +265,23 @@ tl::expected<size_t, ErrorCode> Hf3fsAdapter::WriteAt(int fd, const iovec* iov,
         int ret =
             hf3fs_prep_io(&ior_write, &threefs_iov, false, threefs_iov.base, fd,
                           current_offset, copied, nullptr);
-        if (ret < 0) break;
+        if (ret < 0) {
+            io_error = -ret;
+            break;
+        }
         ret = hf3fs_submit_ios(&ior_write);
-        if (ret < 0) break;
+        if (ret < 0) {
+            io_error = -ret;
+            break;
+        }
         struct hf3fs_cqe cqe;
         ret = WaitForCqe(&ior_write, &cqe);
         // ret == 0 is a timeout: cqe was never filled, so it must be
         // checked before touching cqe.result.
-        if (ret <= 0 || cqe.result < 0) break;
+        if (ret <= 0 || cqe.result < 0) {
+            io_error = (ret == 0) ? ETIMEDOUT : (ret < 0 ? -ret : -cqe.result);
+            break;
+        }
 
         size_t bytes_written = cqe.result;
         if (bytes_written == 0) break;
@@ -261,7 +292,9 @@ tl::expected<size_t, ErrorCode> Hf3fsAdapter::WriteAt(int fd, const iovec* iov,
     }
 
     if (total_written != total_length) {
-        InvalidateResourcesOnMountFailure();
+        if (io_error != 0 && IsMountLevelError(io_error)) {
+            InvalidateResourcesOnMountFailure();
+        }
         return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
     }
     return total_written;
@@ -295,19 +328,29 @@ tl::expected<size_t, ErrorCode> Hf3fsAdapter::ReadAt(int fd, iovec* iov,
     int iov_idx = 0;
     size_t iov_off = 0;
     off_t current_offset = static_cast<off_t>(offset);
+    int io_error = 0;
 
     while (remaining > 0) {
         size_t chunk = std::min(remaining, resource->config_.iov_size);
         int ret = hf3fs_prep_io(&ior_read, &threefs_iov, true, threefs_iov.base,
                                 fd, current_offset, chunk, nullptr);
-        if (ret < 0) break;
+        if (ret < 0) {
+            io_error = -ret;
+            break;
+        }
         ret = hf3fs_submit_ios(&ior_read);
-        if (ret < 0) break;
+        if (ret < 0) {
+            io_error = -ret;
+            break;
+        }
         struct hf3fs_cqe cqe;
         ret = WaitForCqe(&ior_read, &cqe);
         // ret == 0 is a timeout: cqe was never filled, so it must be
         // checked before touching cqe.result.
-        if (ret <= 0 || cqe.result < 0) break;
+        if (ret <= 0 || cqe.result < 0) {
+            io_error = (ret == 0) ? ETIMEDOUT : (ret < 0 ? -ret : -cqe.result);
+            break;
+        }
 
         size_t bytes_read = cqe.result;
         if (bytes_read == 0) break;
@@ -333,7 +376,9 @@ tl::expected<size_t, ErrorCode> Hf3fsAdapter::ReadAt(int fd, iovec* iov,
     }
 
     if (total_read != total_length) {
-        InvalidateResourcesOnMountFailure();
+        if (io_error != 0 && IsMountLevelError(io_error)) {
+            InvalidateResourcesOnMountFailure();
+        }
         return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
     }
     return total_read;

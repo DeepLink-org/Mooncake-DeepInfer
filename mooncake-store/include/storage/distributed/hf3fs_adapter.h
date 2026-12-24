@@ -67,6 +67,11 @@ class Hf3fsAdapter : public FileSystemAdapter {
     // hf3fs_wait_for_ios.
     int WaitForCqe(struct hf3fs_ior* ior, struct hf3fs_cqe* cqe);
 
+    // Whether an errno indicates the 3fs mount went away (hung daemon,
+    // remount, connection loss) rather than a caller error. Only
+    // mount-level errors justify dropping every thread's USRBIO resources.
+    static bool IsMountLevelError(int err);
+
     // Drop every thread's USRBIO resources so the next I/O on each thread
     // re-creates them against the current mount. Called after an I/O error
     // that indicates the mount went away (remount, FUSE abort).
