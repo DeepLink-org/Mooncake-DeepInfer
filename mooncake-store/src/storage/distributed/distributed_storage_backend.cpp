@@ -1,5 +1,7 @@
 #include "storage/distributed/distributed_storage_backend.h"
 
+#include <hf3fs_usrbio.h>
+
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
@@ -659,6 +661,21 @@ tl::expected<void, ErrorCode> DistributedStorageBackend::ExecuteSingleIo(
     return {};
 }
 
+void DistributedStorageBackend::InvalidateShardCache() {
+    std::lock_guard cache_lock(shard_files_mutex_);
+    for (auto& [idx, shard] : shard_files_) {
+        std::lock_guard shard_lock(shard->mutex);
+        if (shard->fd >= 0) {
+            // The mount is gone: close() has nothing to release, but the
+            // process-local USRBIO registration must be cleared or it
+            // collides with fd numbers reused by later opens.
+            hf3fs_dereg_fd(shard->fd);
+            shard->fd = -1;
+        }
+    }
+    shard_files_.clear();
+}
+
 void DistributedStorageBackend::ExecuteShardBatchIo(
     std::vector<DfsIoOp>& ops,
     std::vector<tl::expected<void, ErrorCode>>& results, bool write) {
@@ -685,36 +702,34 @@ void DistributedStorageBackend::ExecuteShardBatchIo(
     if (!fs_adapter_->SupportsFdReopen()) return;
 
     // A remount invalidates every cached shard fd at once, so a batch that
-    // fails wholesale (all requests erroring) is a mount-level failure, not
-    // per-key corruption. Reopen each affected shard once and retry the
-    // failed requests through the fresh descriptors. Without this, the
-    // batch path keeps using stale fds until some external event rotates
-    // the shard cache, which can take minutes after a remount.
-    std::set<ShardFile*> reopened;
+    // fails wholesale is a mount-level failure, not per-key corruption.
+    // Drop the whole shard cache (deregistering every fd from the
+    // process-local USRBIO table) and retry the failed requests through
+    // fresh opens. Retrying per shard instead would leave stale
+    // registrations that collide with reused fd numbers for minutes.
+    bool any_failed = false;
+    for (auto* op : io_ops) {
+        if (!results[op->index]) {
+            any_failed = true;
+            break;
+        }
+    }
+    if (!any_failed) return;
+
+    LOG(WARNING) << "DFS batch I/O failed; invalidating shard cache and "
+                 << "retrying " << io_ops.size() << " request(s)";
+    InvalidateShardCache();
+
     std::vector<FdIoRequest> retry_requests;
     std::vector<DfsIoOp*> retry_ops;
-    for (size_t i = 0; i < io_ops.size(); ++i) {
-        if (results[io_ops[i]->index]) continue;
-        auto shard = GetOrOpenShard(io_ops[i]->descriptor);
+    for (auto* op : io_ops) {
+        if (results[op->index]) continue;
+        auto shard = GetOrOpenShard(op->descriptor);
         if (!shard) continue;
-        if (!reopened.insert(*shard).second) {
-            // Already reopened in this batch; reuse the fresh fd.
-            retry_requests.push_back({(*shard)->fd, io_ops[i]->iovs.data(),
-                                      static_cast<int>(io_ops[i]->iovs.size()),
-                                      io_ops[i]->file_offset});
-            retry_ops.push_back(io_ops[i]);
-            continue;
-        }
-        // Match ExecuteSingleIo's admission pattern: stop new readers,
-        // then take the exclusive lock so in-flight I/O drains first.
-        std::unique_lock admission((*shard)->admission_mutex);
-        std::lock_guard lock((*shard)->mutex);
-        auto reopen = ReopenShardLocked(**shard);
-        if (!reopen) continue;
-        retry_requests.push_back({(*shard)->fd, io_ops[i]->iovs.data(),
-                                  static_cast<int>(io_ops[i]->iovs.size()),
-                                  io_ops[i]->file_offset});
-        retry_ops.push_back(io_ops[i]);
+        retry_requests.push_back({(*shard)->fd, op->iovs.data(),
+                                  static_cast<int>(op->iovs.size()),
+                                  op->file_offset});
+        retry_ops.push_back(op);
     }
     if (!retry_requests.empty()) {
         SubmitBatchIo(retry_requests, retry_ops, results, write, false);

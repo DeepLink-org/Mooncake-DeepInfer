@@ -161,6 +161,13 @@ class DistributedStorageBackend : public StorageBackendInterface {
     // descriptor concurrently. On failure the descriptor is reset to -1 so a
     // later GetOrOpenShard reinitializes it.
     tl::expected<void, ErrorCode> ReopenShardLocked(ShardFile& shard);
+    // Drops every cached shard fd and clears its process-local USRBIO
+    // registration. Called after a mount-level failure (e.g. a 3fs remount):
+    // the descriptors point into the dead mount, and the registration table
+    // entries would otherwise collide with fd numbers reused by later opens.
+    // The fds themselves are not closed; the mount is gone, so close() has
+    // nothing to release, and the kernel reclaims the numbers on reuse.
+    void InvalidateShardCache();
     tl::expected<int, ErrorCode> OpenBucket(
         const DistributedFSDescriptor& descriptor);
     bool UsesBucketAllocator() const;
